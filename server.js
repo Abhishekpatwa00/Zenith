@@ -69,11 +69,23 @@ async function initDB() {
       id TEXT PRIMARY KEY, stored_name TEXT NOT NULL, original_name TEXT NOT NULL,
       expires_at INTEGER NOT NULL, read_at INTEGER
     );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, completed INTEGER DEFAULT 0,
+      assignee_id TEXT, created_at INTEGER DEFAULT (strftime('%s','now'))
+    );
+    CREATE TABLE IF NOT EXISTS activity_log (
+      id TEXT PRIMARY KEY, type TEXT NOT NULL, description TEXT NOT NULL,
+      created_at INTEGER DEFAULT (strftime('%s','now'))
+    );
     INSERT OR IGNORE INTO channels (id, name, description) VALUES
       ('chan-general','general','Everyone here'),
       ('chan-ops','ops','Operational coordination'),
       ('chan-random','random','Off-topic chaos');
   `);
+  
+  // Migrate existing tables
+  try { db.run("ALTER TABLE tasks ADD COLUMN assignee_id TEXT;"); } catch (e) {}
+  
   saveDB();
   console.log('[DB] Initialized.');
 }
@@ -147,6 +159,9 @@ app.post('/api/join', (req, res) => {
   try {
     dbRun('INSERT INTO users (id, username, avatar_color) VALUES (?, ?, ?)',
           [id, username.trim(), color]);
+    dbRun('INSERT INTO activity_log (id, type, description) VALUES (?, ?, ?)',
+          [uuidv4(), 'user', `${username.trim()} joined the network`]);
+    broadcast({ type: 'activity_new' });
     return res.json({ user: dbGet('SELECT * FROM users WHERE id = ?', [id]) });
   } catch {
     const existing = dbGet('SELECT * FROM users WHERE username = ?', [username.trim()]);
@@ -164,11 +179,64 @@ app.post('/api/channels', (req, res) => {
   const { name, description } = req.body;
   if (!name) return res.status(400).json({ error: 'Name required.' });
   const id = uuidv4();
+  const cleanName = name.toLowerCase().replace(/\s+/g, '-');
   dbRun('INSERT INTO channels (id, name, description) VALUES (?, ?, ?)',
-        [id, name.toLowerCase().replace(/\s+/g, '-'), description || '']);
+        [id, cleanName, description || '']);
   const channel = dbGet('SELECT * FROM channels WHERE id = ?', [id]);
+  dbRun('INSERT INTO activity_log (id, type, description) VALUES (?, ?, ?)',
+        [uuidv4(), 'channel', `Channel #${cleanName} created`]);
   broadcast({ type: 'channel_created', channel });
+  broadcast({ type: 'activity_new' });
   res.json({ channel });
+});
+
+app.delete('/api/channels/:id', (req, res) => {
+  dbRun('DELETE FROM channels WHERE id = ?', [req.params.id]);
+  broadcast({ type: 'channel_deleted', id: req.params.id });
+  res.json({ success: true });
+});
+
+// ── API: Activity ─────────────────────────────────────────────────────────────
+app.get('/api/activity', (req, res) => {
+  res.json({ activity: dbAll('SELECT * FROM activity_log ORDER BY created_at DESC LIMIT 50') });
+});
+
+// ── API: Tasks ────────────────────────────────────────────────────────────────
+app.get('/api/tasks', (req, res) => {
+  res.json({ 
+    tasks: dbAll(`
+      SELECT t.*, u.username as assignee_name, u.avatar_color as assignee_color
+      FROM tasks t 
+      LEFT JOIN users u ON u.id = t.assignee_id 
+      ORDER BY t.created_at ASC
+    `)
+  });
+});
+
+app.post('/api/tasks', (req, res) => {
+  const { title, assignee_id } = req.body;
+  if (!title) return res.status(400).json({ error: 'Title required.' });
+  const id = uuidv4();
+  dbRun('INSERT INTO tasks (id, title, completed, assignee_id) VALUES (?, ?, 0, ?)', [id, title, assignee_id || null]);
+  const task = dbGet(`
+    SELECT t.*, u.username as assignee_name, u.avatar_color as assignee_color
+    FROM tasks t LEFT JOIN users u ON u.id = t.assignee_id WHERE t.id = ?
+  `, [id]);
+  dbRun('INSERT INTO activity_log (id, type, description) VALUES (?, ?, ?)',
+        [uuidv4(), 'task', `Task "${title}" created`]);
+  broadcast({ type: 'task_created', task });
+  broadcast({ type: 'activity_new' });
+  res.json({ task });
+});
+
+app.put('/api/tasks/:id', (req, res) => {
+  const { completed } = req.body;
+  if (completed === undefined) return res.status(400).json({ error: 'Completed status required.' });
+  dbRun('UPDATE tasks SET completed = ? WHERE id = ?', [completed ? 1 : 0, req.params.id]);
+  const task = dbGet('SELECT * FROM tasks WHERE id = ?', [req.params.id]);
+  if (!task) return res.status(404).json({ error: 'Task not found.' });
+  broadcast({ type: 'task_updated', task });
+  res.json({ task });
 });
 
 // ── API: Messages ─────────────────────────────────────────────────────────────
@@ -188,12 +256,33 @@ app.get('/api/channels/:channelId/messages', (req, res) => {
 });
 
 // ── API: Files ────────────────────────────────────────────────────────────────
+app.get('/api/files/all', (req, res) => {
+  res.json({
+    files: dbAll(`
+      SELECT f.*, u.username as uploader_name 
+      FROM files f 
+      LEFT JOIN users u ON u.id = f.uploader_id 
+      ORDER BY f.created_at DESC LIMIT 100
+    `)
+  });
+});
+
 app.post('/api/upload', upload.single('file'), (req, res) => {
   const { originalname, filename, mimetype, size } = req.file;
   const id = uuidv4();
+  const userId = req.body.userId || null;
   dbRun('INSERT INTO files (id, original_name, stored_name, mime_type, size, uploader_id) VALUES (?, ?, ?, ?, ?, ?)',
-        [id, originalname, filename, mimetype, size, req.body.userId || null]);
-  res.json({ file: { id, original_name: originalname, mime_type: mimetype, size } });
+        [id, originalname, filename, mimetype, size, userId]);
+  
+  const file = dbGet('SELECT f.*, u.username as uploader_name FROM files f LEFT JOIN users u ON u.id = f.uploader_id WHERE f.id = ?', [id]);
+  
+  if (file.uploader_name) {
+    dbRun('INSERT INTO activity_log (id, type, description) VALUES (?, ?, ?)',
+          [uuidv4(), 'file', `${file.uploader_name} uploaded ${originalname}`]);
+    broadcast({ type: 'activity_new' });
+  }
+
+  res.json({ file });
 });
 
 app.get('/api/files/:fileId', (req, res) => {
